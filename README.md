@@ -139,7 +139,7 @@ Use `dotfiles sync -m "tweak prompt"` to provide a custom commit message.
 
 | Command | What it does |
 |---|---|
-| `dotfiles init [--repo URL] [--yes]` | Clone the repo, or create it. Seeds the manifest and a `.gitignore`. |
+| `dotfiles init [--repo URL] [--yes]` | Clone the repo, or create it. Seeds the manifest and a `.gitignore`. Installs the pre-commit secret guard if gitleaks is available (see [Secret guard](#secret-guard)). |
 | `dotfiles add [--label T] [--yes] <path>...` | Move a file/dir into the repo, symlink it back, record it in the manifest, commit. Audits directories first. |
 | `dotfiles link` (alias `apply`) | Symlink every manifest entry present in the repo but not yet linked here. Backs up conflicts as `*.bak`. |
 | `dotfiles sync [-m MESSAGE]` | Commit working tree changes with a timestamp (or the supplied message), pull remote changes, then push. |
@@ -285,6 +285,33 @@ themselves or are happy to be a plain git repo *in place* — `git init` in
 `~/.claude` and push that, rather than symlinking pieces of it elsewhere. Keep
 dotter for what it is good at: configs that only you write.
 
+## Secret guard
+
+`dotfiles init` installs a pre-commit hook that runs
+[gitleaks](https://github.com/gitleaks/gitleaks) over the staged changes before
+every commit: `add`, `sync`, and anything else that commits in the repo.
+
+```bash
+brew install gitleaks    # init offers to do this if brew is present
+dotfiles init --repo https://github.com/<you>/dotfiles
+```
+
+- **Fail-closed at commit time.** If gitleaks is missing when a commit happens,
+  the commit is refused.
+- **Fail-open at init time.** Without gitleaks, `init` still succeeds and prints a
+  warning that the guard is not installed. Containers and bare VPSes keep working.
+- **A leak blocks the commit, and the change stays in the working tree.** `add`
+  and `sync` exit non-zero after the hook refuses, so the staged change is still
+  there. Fix it (or `dotfiles rm` the file) and run the command again.
+- **Existing hooks are never overwritten.** A `pre-commit` hook that dotter did
+  not write is left alone, with a warning.
+- **Repo-local config.** If the repo contains `.gitleaks.toml`, the hook uses it.
+  Otherwise gitleaks' default rules apply.
+
+The hook lives in the repo's hooks directory (`.git/hooks`, or `core.hooksPath`),
+which git never tracks. That is why `init` installs it on each machine. A
+freshly cloned repo has no guard until `init` runs.
+
 ## What to watch out for
 
 These are all deliberate, and each one is the scar tissue of a real failure —
@@ -331,8 +358,8 @@ about as a user.
 - **No conflict resolution.** `sync` is `pull --ff-only` then `push`. If two
   machines edited the same file and diverged, it tells you and stops — resolve
   it with git, in the repo, like any other merge.
-- **No secret scanning.** The `add` audit matches on *filenames*, not contents.
-  A credential in a file named `config.toml` will not be caught.
+- **The `add` audit matches on filenames, not contents.** Content scanning is
+  done by the secret guard below, which runs at commit time.
 
 ## Documentation
 
