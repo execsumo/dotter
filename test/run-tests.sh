@@ -133,6 +133,94 @@ test_init_gitignore() {
   grep -q "\*\.swp" "$gi" || return 1
 }
 
+# A stub gitleaks on PATH. STUB_LEAK=1 makes it report a leak; otherwise it passes.
+make_gitleaks_stub() {
+  local d="$TEST_DIR/stub-bin"
+  mkdir -p "$d"
+  cat > "$d/gitleaks" <<'STUB'
+#!/usr/bin/env bash
+if [ "${STUB_LEAK:-0}" = "1" ]; then echo "leaks found: 1" >&2; exit 1; fi
+exit 0
+STUB
+  chmod +x "$d/gitleaks"
+  printf '%s' "$d"
+}
+
+test_init_installs_guard() {
+  local stub hook
+  stub="$(make_gitleaks_stub)"
+  hook="$DOTFILES_DIR/.git/hooks/pre-commit"
+  PATH="$stub:$PATH" "$BIN" init --repo "$REMOTE_DIR" --yes >/dev/null
+  [ -x "$hook" ] || return 1
+  grep -qF "dotter-managed: gitleaks pre-commit guard" "$hook" || return 1
+  # The already-present branch of init must also (re)install the guard.
+  rm -f "$hook"
+  PATH="$stub:$PATH" "$BIN" init --repo "$REMOTE_DIR" --yes >/dev/null
+  [ -x "$hook" ] || return 1
+}
+
+test_guard_blocks_leak() {
+  local stub
+  stub="$(make_gitleaks_stub)"
+  PATH="$stub:$PATH" "$BIN" init --repo "$REMOTE_DIR" --yes >/dev/null
+  echo "token=abc" > "$DOTFILES_DIR/leak.txt"
+  git -C "$DOTFILES_DIR" add leak.txt
+  if STUB_LEAK=1 PATH="$stub:$PATH" git -C "$DOTFILES_DIR" commit -qm leak >/dev/null 2>&1; then
+    echo "a commit with a detected leak was allowed"
+    return 1
+  fi
+  # The same hook must still let clean commits through.
+  git -C "$DOTFILES_DIR" rm -q --cached leak.txt
+  echo ok > "$DOTFILES_DIR/clean.txt"
+  git -C "$DOTFILES_DIR" add clean.txt
+  STUB_LEAK=0 PATH="$stub:$PATH" git -C "$DOTFILES_DIR" commit -qm clean >/dev/null 2>&1 \
+    || { echo "a clean commit was blocked"; return 1; }
+}
+
+test_guard_fails_closed_without_gitleaks() {
+  local stub hook empty out rc=0
+  stub="$(make_gitleaks_stub)"
+  hook="$DOTFILES_DIR/.git/hooks/pre-commit"
+  PATH="$stub:$PATH" "$BIN" init --repo "$REMOTE_DIR" --yes >/dev/null
+  empty="$TEST_DIR/empty-bin"
+  mkdir -p "$empty"
+  out="$(env -i PATH="$empty" "$BASH" "$hook" 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || { echo "hook passed with gitleaks absent"; return 1; }
+  printf '%s' "$out" | grep -q "refusing to commit" || return 1
+}
+
+test_init_without_gitleaks_warns() {
+  local bindir filtered="" d out rc=0
+  bindir="$TEST_DIR/tools"
+  mkdir -p "$bindir"
+  # Only git and bash are visible in the tools dir. A failing brew stub lets the
+  # install branch run without touching the machine; its log proves it ran.
+  ln -s "$(command -v git)" "$bindir/git"
+  ln -s "$(command -v bash)" "$bindir/bash"
+  printf '#!/usr/bin/env bash\necho "brew $*" >> "%s/brew.log"\nexit 1\n' "$TEST_DIR" > "$bindir/brew"
+  chmod +x "$bindir/brew"
+  # PATH minus any directory holding a real gitleaks.
+  local IFS=:
+  for d in $PATH; do [ -x "$d/gitleaks" ] || filtered="$filtered:$d"; done
+  unset IFS
+  out="$(PATH="$bindir$filtered" "$BIN" init --repo "$REMOTE_DIR" --yes 2>&1)" || rc=$?
+  [ "$rc" -eq 0 ] || { echo "init failed without gitleaks: $out"; return 1; }
+  printf '%s' "$out" | grep -q "NOT installed" || { echo "no warning: $out"; return 1; }
+  [ ! -e "$DOTFILES_DIR/.git/hooks/pre-commit" ] || return 1
+  [ -f "$TEST_DIR/brew.log" ] || { echo "brew install was not attempted"; return 1; }
+}
+
+test_guard_leaves_foreign_hook_alone() {
+  local stub hook out
+  stub="$(make_gitleaks_stub)"
+  hook="$DOTFILES_DIR/.git/hooks/pre-commit"
+  PATH="$stub:$PATH" "$BIN" init --repo "$REMOTE_DIR" --yes >/dev/null
+  printf '#!/bin/sh\necho mine\n' > "$hook"
+  out="$(PATH="$stub:$PATH" "$BIN" init --repo "$REMOTE_DIR" --yes 2>&1)"
+  grep -q "echo mine" "$hook" || { echo "foreign hook was overwritten"; return 1; }
+  printf '%s' "$out" | grep -q "not dotter's" || return 1
+}
+
 test_ssh_warning() {
   "$BIN" init --repo "git@github.com:foo/bar.git" >out 2>&1 || true
   grep -q "HTTPS" out || return 1
@@ -433,6 +521,11 @@ run_test "Sync no upstream" test_sync_no_upstream
 run_test "Sync default and custom messages" test_sync_messages
 run_test "Init branch main explicitly" test_init_branch_main
 run_test "Init gitignore seeded" test_init_gitignore
+run_test "Init installs gitleaks pre-commit guard" test_init_installs_guard
+run_test "Guard blocks a commit with a detected leak" test_guard_blocks_leak
+run_test "Guard fails closed when gitleaks is absent" test_guard_fails_closed_without_gitleaks
+run_test "Init without gitleaks warns and still succeeds" test_init_without_gitleaks_warns
+run_test "Guard leaves a foreign pre-commit hook alone" test_guard_leaves_foreign_hook_alone
 run_test "SSH remote warning" test_ssh_warning
 run_test "Rm restores file" test_rm_restores
 run_test "Add outside HOME rejected" test_add_outside_home
