@@ -228,13 +228,34 @@ letting it fail later, confusingly.
 
 ---
 
+## The secret guard
+
+`init` installs a pre-commit hook that runs gitleaks over staged changes. It is
+the one place this tool depends on an outside program, and it is kept optional
+at both ends.
+
+- **Why in `init`.** Hooks are per-clone and untracked, so the guard disappears
+  on every new machine unless something installs it. `init` is the one command
+  that runs once per machine.
+- **Why fail-open at init, fail-closed at commit.** vibebox runs `init --yes`
+  unattended in containers with no gitleaks and often no brew. Failing `init`
+  there would break onboarding. Instead `init` warns and succeeds. Once the
+  guard is installed, a missing gitleaks refuses the commit, so the guard cannot
+  quietly stop working.
+- **Why no config file of our own.** The hook uses the repo's `.gitleaks.toml`
+  when present and gitleaks' defaults otherwise. The tool does not ship a rule
+  set, which would be one more thing to keep in step with upstream.
+- **Why never overwrite.** A `pre-commit` hook dotter did not write is someone
+  else's. A marker line identifies dotter's hook, so it can be refreshed while
+  anything else is left alone.
+
 ## What is deliberately absent
 
 | Not here | Why |
 |---|---|
 | Templating (per-machine variants) | Shell already has `if [ "$(uname)" = Darwin ]`. A templating language is a second, worse programming language. |
 | Encryption / secret management | The allow-list keeps secrets out entirely. Encrypting them would invite tracking them. |
-| Third-party dependencies | chezmoi and mackup were evaluated and rejected: they solve templating and encryption, which is the problem we do not have. |
+| Third-party dependencies | chezmoi and mackup were evaluated and rejected: they solve templating and encryption, which is the problem we do not have. gitleaks is the single optional exception: the commit guard in *The secret guard* above. Nothing requires it. |
 | Conflict resolution | Git's is better than ours would be. |
 | Auto-pruning of stray symlinks | Deleting symlinks written by *other* tools is not a call this tool should make unattended. `status` reports; you decide. |
 | A daemon / file watcher | Sync is an intentional act. Ambient sync makes "what did that just push?" unanswerable. |
