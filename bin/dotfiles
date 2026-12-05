@@ -429,6 +429,70 @@ confirm() {
 
 # ── Commands ──────────────────────────────────────────────────────────────────
 
+# ── Secret guard ──────────────────────────────────────────────────────────────
+# A pre-commit hook that runs gitleaks over the staged changes. Hooks live in
+# .git/hooks (or core.hooksPath), which git never tracks, so without this step
+# a new machine has no guard at all. The marker line lets us recognise a hook we
+# wrote and refresh it, and leaves anyone else's hook alone.
+#
+# Fail-closed at commit time: if gitleaks has gone missing since init, the commit
+# is refused rather than waved through unscanned. Fail-open at init time: a
+# machine without gitleaks (a bare container, say) still gets a working repo,
+# just with a loud warning, because vibebox's onboarding runs init unattended.
+GUARD_MARKER="# dotter-managed: gitleaks pre-commit guard"
+
+write_guard_hook() {
+  cat <<'HOOK'
+#!/usr/bin/env bash
+# dotter-managed: gitleaks pre-commit guard
+# Refuses a commit that stages a secret. Fails closed when gitleaks is absent.
+set -euo pipefail
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "pre-commit: gitleaks not found; refusing to commit (brew install gitleaks)" >&2
+  exit 1
+fi
+root="$(git rev-parse --show-toplevel)"
+if [ -f "$root/.gitleaks.toml" ]; then
+  exec gitleaks git --pre-commit --staged --redact --no-banner --exit-code 1 \
+    --config "$root/.gitleaks.toml" "$root"
+fi
+exec gitleaks git --pre-commit --staged --redact --no-banner --exit-code 1 "$root"
+HOOK
+}
+
+install_secret_guard() {
+  local hooks hook
+  hooks="$(git_d rev-parse --git-path hooks 2>/dev/null)" \
+    || { warn "cannot locate the git hooks directory — secret guard not installed"; return 0; }
+  case "$hooks" in
+    /*) ;;
+    *)  hooks="$DOTFILES_DIR/$hooks" ;;
+  esac
+  hook="$hooks/pre-commit"
+
+  if ! command -v gitleaks >/dev/null 2>&1 && command -v brew >/dev/null 2>&1; then
+    if confirm "Install gitleaks (pre-commit secret guard) with brew?"; then
+      brew install gitleaks >/dev/null 2>&1 || warn "brew install gitleaks failed"
+    fi
+  fi
+  if ! command -v gitleaks >/dev/null 2>&1; then
+    warn "gitleaks not installed — pre-commit secret guard NOT installed"
+    info "Install it (brew install gitleaks), then re-run 'dotfiles init' to enable it."
+    return 0
+  fi
+
+  if [ -e "$hook" ] && ! grep -qF "$GUARD_MARKER" "$hook" 2>/dev/null; then
+    warn "$hook exists and is not dotter's — leaving it alone"
+    info "Merge the guard into it by hand, or move it aside and re-run 'dotfiles init'."
+    return 0
+  fi
+
+  mkdir -p "$hooks"
+  write_guard_hook > "$hook"
+  chmod +x "$hook"
+  ok "pre-commit secret guard installed ($hook)"
+}
+
 cmd_init() {
   local repo="" ; ASSUME_YES="${ASSUME_YES:-0}"
   while [ $# -gt 0 ]; do
@@ -446,6 +510,7 @@ cmd_init() {
     check_https_remote || true
     [ -f "$MANIFEST" ] || { manifest_seed; ok "Seeded manifest"; }
     ensure_gitignore
+    install_secret_guard
     return 0
   fi
 
@@ -536,6 +601,7 @@ cmd_init() {
     git_d add .gitignore dotfiles.manifest 2>/dev/null || true
     git_d commit -qm "dotfiles: initialise manifest and gitignore" || true
   fi
+  install_secret_guard
   ok "Ready. Next: 'dotfiles link' to apply, or 'dotfiles add <path>' to track something."
 }
 
